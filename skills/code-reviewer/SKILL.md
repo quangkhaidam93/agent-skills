@@ -30,7 +30,8 @@ Offload all git/CLI discovery, generated-file filtering, static checks, sorting,
    code-reviewer prepare --cwd <repo_path>
    ```
    - If `"status": "repo_not_found"`, follow `project-registry` to scan/clone first.
-   - Use the returned `cwd`, `review_files`, `skipped_generated_files`, and `diff`.
+   - Use the returned `cwd`, `review_files`, `skipped_generated_files`, `diff_file`, and `diff`.
+   - **Never re-run `git diff`:** `diff_file` already contains the **full** non-generated diff. If `diff_truncated` is `true`, read `diff_file` directly with `read_file` (line ranges) instead of running `git -C <cwd> diff ...`.
 
 2. **Run `check-code-quality` + SAST/secret scans (fail-fast):**
    ```bash
@@ -45,9 +46,9 @@ Offload all git/CLI discovery, generated-file filtering, static checks, sorting,
 ## Phase 2 — Env config sync & review non-generated changes
 
 1. **Check environment config synchronization** (whenever any env config file like `dev.toml`, `.env.qc`, `staging.yaml`, `prod.json` is in `review_files`):
-   Write the diff from step 1 to a scratch file (e.g. `/tmp/review_diff.patch`) and pass `--diff-file` (avoid `<< 'EOF'` heredocs):
+   Pass the `diff_file` returned by step 1 directly (avoid `<< 'EOF'` heredocs):
    ```bash
-   code-reviewer env-sync --cwd <cwd> --diff-file /tmp/review_diff.patch
+   code-reviewer env-sync --cwd <cwd> --diff-file <diff_file>
    ```
    - If `sync_gaps` is non-empty (keys added/removed in one env but missing/lingering in sibling envs), report each gap as a `High` (missing in `prod`/`stg`) or `Medium` finding with the exact sibling file and keys to sync.
    - If only `value_only_notes` is present (value changed without adding/removing keys), **do not flag as an error** — just add a brief note reminding the user.

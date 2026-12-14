@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -201,6 +202,21 @@ def main() -> int:
             raw_diff = diff_res.stdout if review_files else ""
             scope = f"HEAD vs {base_ref}"
 
+        full_diff = filter_diff(raw_diff, 0)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix="code_review_",
+            suffix=".patch",
+            dir="/tmp",
+            delete=False,
+        ) as tf:
+            tf.write(full_diff)
+            diff_file_path = tf.name
+
+        diff_preview = filter_diff(raw_diff, args.max_diff_lines)
+        diff_truncated = args.max_diff_lines > 0 and len(full_diff.splitlines()) > args.max_diff_lines
+
         print(
             json.dumps(
                 {
@@ -212,7 +228,9 @@ def main() -> int:
                     "base_branch": base_branch,
                     "review_files": review_files,
                     "skipped_generated_files": skipped,
-                    "diff": filter_diff(raw_diff, args.max_diff_lines),
+                    "diff_file": diff_file_path,
+                    "diff_truncated": diff_truncated,
+                    "diff": diff_preview,
                 },
                 indent=2,
             )
