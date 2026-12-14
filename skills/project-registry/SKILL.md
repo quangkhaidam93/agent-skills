@@ -5,7 +5,7 @@ description: "Use this skill whenever managing local code folders (scan_roots), 
 
 # Project registry, worktree setup, and MR context
 
-Shared repository state lives in `~/.config/agent-skills/projects.json` (schema in `projects.example.json`). Use the `project-registry` CLI directly (installed in `~/.local/bin`, no `python3` wrapper, no quotes around URLs/paths without spaces so approvals generalize by subcommand):
+Shared repository state lives in `~/.config/agent-skills/projects.json` (schema in `projects.example.json`). Use the `project-registry` CLI directly by name (never prefix `~/.local/bin/`, no `python3` wrapper, no quotes around URLs/paths without spaces so approvals generalize by subcommand). If it fails inside the sandbox with `not found` or `PermissionError` accessing `projects.json`, retry the exact same command name with `BypassSandbox: true`:
 
 | Task | Command |
 |---|---|

@@ -14,7 +14,7 @@ Offload all git/CLI discovery, generated-file filtering, static checks, sorting,
 | **3. Env Sync** | `code-reviewer env-sync` | Flag added/removed env keys missing in sibling environments (`dev`/`qc`/`stg`/`prod`) |
 | **4. Report & Export** | `code-reviewer export` | Sort findings (`Critical` → `High` → `Medium` → `Low`), compute stats, write Markdown table |
 
-> Run commands directly using the `code-reviewer`, `check-code-quality`, and `project-registry` binaries (installed in `~/.local/bin`, single-line, no `python3` wrapper, no heredocs or unnecessary quotes).
+> Run commands directly by name (`code-reviewer`, `check-code-quality`, `project-registry` — never prefix `~/.local/bin/`, single-line, no `python3` wrapper, no heredocs or unnecessary quotes). If a command fails inside the sandbox with `not found` or `PermissionError` accessing `~/.config/agent-skills/projects.json`, retry the exact same command name with `BypassSandbox: true`.
 
 ## Phase 1 — Prepare context & run quality + security gate
 

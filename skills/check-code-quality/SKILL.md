@@ -17,7 +17,7 @@ description: "Use this skill whenever running local static code analysis, linter
 | **Kotlin** | `ktlint` / `./gradlew detekt` | `lizard` · `jscpd` | — |
 | **JS / TS** | `eslint` · `tsc --noEmit` (TS) | `lizard` · `jscpd` | — |
 
-> Use the `check-code-quality run` command directly (installed in `~/.local/bin`, single-line, no `python3` wrapper, no unnecessary quotes).
+> Use the `check-code-quality run` command directly by name (never prefix `~/.local/bin/`, single-line, no `python3` wrapper, no unnecessary quotes). If it fails inside the sandbox with `not found` or `PermissionError` accessing `~/.config/agent-skills/projects.json`, retry the exact same command name with `BypassSandbox: true`.
 
 ## Running checks
 
