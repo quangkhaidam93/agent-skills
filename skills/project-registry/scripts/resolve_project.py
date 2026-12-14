@@ -123,10 +123,15 @@ def parse_input_url(url: str) -> dict[str, Any]:
 
 def load_registry(config_path: Path) -> dict[str, Any]:
     """Load projects registry JSON, returning a default skeleton if missing."""
-    if not config_path.exists():
+    try:
+        with config_path.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
         return {"default_root": "~/code", "scan_roots": [], "projects": {}}
-    with config_path.open("r", encoding="utf-8") as fh:
-        data = json.load(fh)
+    except PermissionError as exc:
+        raise PermissionError(
+            f"Cannot read {config_path} ({exc}). If running inside a sandbox, retry with sandbox bypassed."
+        ) from exc
     if not isinstance(data, dict):
         raise ValueError(f"Invalid registry format in {config_path}")
     data.setdefault("default_root", "~/code")

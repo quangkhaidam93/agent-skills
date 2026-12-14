@@ -106,9 +106,17 @@ def resolve_or_update_languages(config_path: Path, cwd: Path, url: str | None) -
     registry: dict[str, Any] = {}
     matched_key: str | None = None
 
-    if config_path.exists():
+    try:
         with config_path.open("r", encoding="utf-8") as fh:
             registry = json.load(fh)
+    except FileNotFoundError:
+        registry = {}
+    except PermissionError as exc:
+        raise PermissionError(
+            f"Cannot read {config_path} ({exc}). If running inside a sandbox, retry with sandbox bypassed."
+        ) from exc
+
+    if registry:
         projects = registry.get("projects", {})
         for key, entry in projects.items():
             lp = entry.get("local_path")
