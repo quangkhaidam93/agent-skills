@@ -127,3 +127,17 @@ Only use the following predefined headers underneath each numbered change:
    - `Written service/feature documentation.`: Mark `[x]` if docs/README/API docs were added or updated in the MR diff; otherwise `[ ]`.
    - `Code follows project style and linter rules.`: Mark `[x]` only when `check-code-quality run` returns `"passed": true` **and** `"all_tools_available": true` (`missing_tools` is empty).
    - `Self-tested.`: Leave `[ ]` for the author unless self-testing was directly verified in this session.
+
+## Preview & Confirm Before Pushing to MR/PR
+
+1. **Always preview first:** Output the full generated Markdown MR description to the user in your response.
+2. **Ask for confirmation before pushing:** Never update or create a remote MR/PR automatically. After showing the preview, ask the user whether they want to push it to the remote MR/PR (or create a new MR/PR if working from a local branch).
+3. **Push only after user confirms:** Write the approved Markdown to `/tmp/mr_description.md` and update/create using the platform CLI (run with `BypassSandbox: true` if blocked by sandbox/network):
+   ```bash
+   # GitLab (update existing MR):
+   glab mr update <mr-id-or-url> --description - < /tmp/mr_description.md
+
+   # GitHub (update existing PR):
+   gh pr edit <pr-id-or-url> --body-file /tmp/mr_description.md
+   ```
+   - If no MR/PR exists yet and the user asks to create one, confirm the target branch and title first, then run `glab mr create` / `gh pr create` with `/tmp/mr_description.md`.
