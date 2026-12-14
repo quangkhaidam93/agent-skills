@@ -342,6 +342,39 @@ def run_jscpd_on_files(
     return passed
 
 
+def ensure_dart_pub_get(dart_files: list[str], cwd: Path) -> None:
+    """Run flutter/dart pub get in package roots missing .dart_tool/package_config.json (e.g. fresh worktrees)."""
+    pkg_roots: list[Path] = []
+    seen: set[Path] = set()
+    for rel in dart_files:
+        cur = (cwd / rel).resolve().parent
+        while True:
+            if (cur / "pubspec.yaml").is_file():
+                if cur not in seen:
+                    seen.add(cur)
+                    pkg_roots.append(cur)
+                break
+            if cur == cwd or cur == cur.parent:
+                break
+            cur = cur.parent
+
+    if (cwd / "pubspec.yaml").is_file() and cwd not in seen:
+        pkg_roots.append(cwd)
+
+    for root in pkg_roots:
+        if (root / ".dart_tool" / "package_config.json").exists():
+            continue
+        try:
+            pubspec = (root / "pubspec.yaml").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        is_flutter = "sdk: flutter" in pubspec or bool(re.search(r"^\s*flutter\s*:", pubspec, re.MULTILINE))
+        if is_flutter and shutil.which("flutter"):
+            run_cmd(["flutter", "pub", "get"], root)
+        elif shutil.which("dart"):
+            run_cmd(["dart", "pub", "get"], root)
+
+
 def run_shared_complexity_and_dup(
     files: list[str],
     cwd: Path,
@@ -787,6 +820,7 @@ def main() -> int:
                         all_passed = False
 
             elif lang == "dart":
+                ensure_dart_pub_get(lang_files, cwd)
                 all_passed &= record_check(checks, missing_tools, "dart analyze", ["dart", "analyze", *lang_files], cwd)
                 all_passed &= run_shared_complexity_and_dup(lang_files, cwd, checks, missing_tools)
 
