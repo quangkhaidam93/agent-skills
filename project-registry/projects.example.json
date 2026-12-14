@@ -1,0 +1,26 @@
+{
+  "default_root": "~/code",
+  "scan_roots": [
+    "~/code/work",
+    "~/code/side-projects"
+  ],
+  "projects": {
+    "gitlab.com/my-org/backend/auth-service": {
+      "local_path": "~/code/my-org/backend/auth-service",
+      "remotes": [
+        "git@gitlab.com:my-org/backend/auth-service.git",
+        "https://gitlab.com/my-org/backend/auth-service.git"
+      ],
+      "default_base_branch": "main",
+      "worktree_root": "~/code/.worktrees/auth-service",
+      "issue_base_url": "https://jira.example.com/browse/"
+    },
+    "github.com/quangkhaidam93/agent-skills": {
+      "local_path": "~/code/side-projects/quangkhaidam93/agent-skills",
+      "remotes": [
+        "https://github.com/quangkhaidam93/agent-skills.git"
+      ],
+      "default_base_branch": "main"
+    }
+  }
+}
