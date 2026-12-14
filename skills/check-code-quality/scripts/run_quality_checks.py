@@ -305,6 +305,43 @@ def record_check(
     return passed
 
 
+def run_jscpd_on_files(
+    files: list[str],
+    cwd: Path,
+    checks: list[dict[str, Any]],
+    missing_tools: list[str],
+) -> bool:
+    """Run jscpd with backward-compatible --exit-code / --exitCode flag detection."""
+    if shutil.which("jscpd"):
+        base_cmd = ["jscpd"]
+    elif shutil.which("npx"):
+        base_cmd = ["npx", "--no-install", "jscpd"]
+    else:
+        if "jscpd" not in missing_tools:
+            missing_tools.append("jscpd")
+        return False
+
+    help_res = run_cmd([*base_cmd, "--help"], cwd)
+    help_text = help_res.stdout + "\n" + help_res.stderr
+    if "--exit-code" in help_text:
+        exit_flag = "--exit-code"
+    elif "--exitCode" in help_text:
+        exit_flag = "--exitCode"
+    else:
+        exit_flag = "--exit-code"
+
+    res = run_cmd([*base_cmd, "--silent", exit_flag, "1", *files], cwd)
+    combined = res.stdout + ("\n" + res.stderr if res.stderr else "")
+    if res.returncode != 0 and any(tok in combined.lower() for tok in ("unknown option", "unknown argument", "error: unknown")):
+        alt_flag = "--exitCode" if exit_flag == "--exit-code" else "--exit-code"
+        res = run_cmd([*base_cmd, "--silent", alt_flag, "1", *files], cwd)
+        combined = res.stdout + ("\n" + res.stderr if res.stderr else "")
+
+    passed = res.returncode == 0
+    checks.append({"tool": "jscpd (duplicates)", "passed": passed, "output": trim_lines(combined)})
+    return passed
+
+
 def run_shared_complexity_and_dup(
     files: list[str],
     cwd: Path,
@@ -315,15 +352,7 @@ def run_shared_complexity_and_dup(
     ok = True
     if files:
         ok &= record_check(checks, missing_tools, "lizard (complexity)", ["lizard", "-C", "15", "-w", *files], cwd)
-        jscpd_bin = "jscpd" if shutil.which("jscpd") else ("npx" if shutil.which("npx") else None)
-        if jscpd_bin == "jscpd":
-            ok &= record_check(checks, missing_tools, "jscpd (duplicates)", ["jscpd", "--silent", "--exitCode", "1", *files], cwd)
-        elif jscpd_bin == "npx":
-            ok &= record_check(checks, missing_tools, "jscpd (duplicates)", ["npx", "--no-install", "jscpd", "--silent", "--exitCode", "1", *files], cwd, binary="npx")
-        else:
-            if "jscpd" not in missing_tools:
-                missing_tools.append("jscpd")
-            ok = False
+        ok &= run_jscpd_on_files(files, cwd, checks, missing_tools)
     return ok
 
 
