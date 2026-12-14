@@ -180,6 +180,85 @@ def get_changed_files(platform: str, target: str | None, base: str, cwd: Path) -
     return deduped
 
 
+def get_changed_lines(base: str, files: list[str], cwd: Path) -> dict[str, set[int]] | None:
+    """Return a map of rel_path -> set of added/modified line numbers from git diff, or None if unavailable."""
+    if not files or not shutil.which("git"):
+        return None
+
+    diff_stdout = ""
+    for ref in (f"origin/{base}...HEAD", f"{base}...HEAD", "HEAD"):
+        res = run_cmd(["git", "diff", "--unified=0", "--no-color", ref, "--", *files], cwd)
+        if res.returncode == 0:
+            diff_stdout = res.stdout
+            break
+    else:
+        return None
+
+    changed: dict[str, set[int]] = {f: set() for f in files}
+    current_file: str | None = None
+    for line in diff_stdout.splitlines():
+        if line.startswith("+++ b/"):
+            current_file = line[6:].strip()
+            changed.setdefault(current_file, set())
+        elif line.startswith("+++ "):
+            current_file = None
+        elif line.startswith("@@ ") and current_file:
+            m = re.search(r"\+(\d+)(?:,(\d+))?", line)
+            if m:
+                start = int(m.group(1))
+                count = int(m.group(2)) if m.group(2) is not None else 1
+                if count > 0:
+                    changed[current_file].update(range(start, start + count))
+    return changed
+
+
+def line_in_changed(
+    rel_path: str,
+    start_line: int,
+    end_line: int | None,
+    changed_lines: dict[str, set[int]] | None,
+) -> bool:
+    """Return True if [start_line, end_line] overlaps added/modified lines in rel_path."""
+    if changed_lines is None:
+        return True
+    lines = changed_lines.get(rel_path)
+    if not lines:
+        return False
+    end = end_line if end_line is not None and end_line >= start_line else start_line
+    return any(ln in lines for ln in range(start_line, end + 1))
+
+
+def parse_line_range(raw_line: Any) -> tuple[int, int] | None:
+    """Parse a line or line-range string like '80' or '80-82'."""
+    text = str(raw_line).strip()
+    m = re.match(r"^(\d+)(?:-(\d+))?$", text)
+    if not m:
+        return None
+    start = int(m.group(1))
+    end = int(m.group(2)) if m.group(2) else start
+    return start, end
+
+
+def find_go_func_end(file_path: Path, start_line: int) -> int:
+    """Approximate the closing line of a Go function starting at start_line using brace depth."""
+    try:
+        lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return start_line
+    depth = 0
+    seen_open = False
+    for idx in range(max(0, start_line - 1), len(lines)):
+        for ch in lines[idx]:
+            if ch == "{":
+                depth += 1
+                seen_open = True
+            elif ch == "}":
+                depth -= 1
+                if seen_open and depth <= 0:
+                    return idx + 1
+    return start_line
+
+
 def trim_lines(text: str, limit: int = 30) -> str:
     """Trim tool output to keep agent context compact."""
     lines = [ln for ln in text.strip().splitlines() if ln.strip()]
@@ -195,6 +274,7 @@ def record_check(
     cmd: list[str],
     cwd: Path,
     binary: str | None = None,
+    changed_lines: dict[str, set[int]] | None = None,
 ) -> bool:
     """Run a check tool if installed; otherwise record it in missing_tools and fail-fast."""
     exe = binary or cmd[0]
@@ -205,7 +285,22 @@ def record_check(
 
     res = run_cmd(cmd, cwd)
     passed = res.returncode == 0
-    output = trim_lines(res.stdout + ("\n" + res.stderr if res.stderr else ""))
+    combined = res.stdout + ("\n" + res.stderr if res.stderr else "")
+    if not passed and changed_lines is not None:
+        kept: list[str] = []
+        matched_any_line_diag = False
+        for ln in combined.splitlines():
+            m = re.match(r"^\s*(?:\./)?([^\s:]+):(\d+)(?::\d+)?\b", ln)
+            if m:
+                matched_any_line_diag = True
+                rel = m.group(1)
+                ln_no = int(m.group(2))
+                if line_in_changed(rel, ln_no, ln_no, changed_lines):
+                    kept.append(ln)
+        if matched_any_line_diag:
+            passed = len(kept) == 0
+            combined = "\n".join(kept)
+    output = trim_lines(combined)
     checks.append({"tool": name, "passed": passed, "output": output})
     return passed
 
@@ -232,8 +327,14 @@ def run_shared_complexity_and_dup(
     return ok
 
 
-def run_gitleaks_on_files(files: list[str], cwd: Path, checks: list[dict[str, Any]], missing_tools: list[str]) -> bool:
-    """Run gitleaks strictly on changed files by staging them into a temporary directory."""
+def run_gitleaks_on_files(
+    files: list[str],
+    cwd: Path,
+    checks: list[dict[str, Any]],
+    missing_tools: list[str],
+    changed_lines: dict[str, set[int]] | None = None,
+) -> bool:
+    """Run gitleaks strictly on added/modified lines of changed files."""
     if not shutil.which("gitleaks"):
         if "gitleaks" not in missing_tools:
             missing_tools.append("gitleaks")
@@ -268,12 +369,20 @@ def run_gitleaks_on_files(files: list[str], cwd: Path, checks: list[dict[str, An
                     rel_path = str(Path(raw_file).resolve().relative_to(resolved_tmp))
                 except ValueError:
                     rel_path = raw_file.replace(str(tmp_root) + "/", "").replace(str(resolved_tmp) + "/", "")
+                start_ln = int(item.get("StartLine", 0) or 0)
+                end_ln = int(item.get("EndLine", start_ln) or start_ln)
+                if start_ln > 0 and not line_in_changed(rel_path, start_ln, end_ln, changed_lines):
+                    continue
                 line = item.get("StartLine", "?")
                 rule = item.get("RuleID", "secret")
                 desc = item.get("Description", "Secret detected")
                 match = item.get("Match", "REDACTED")
                 findings.append(f"{rel_path}:{line} [{rule}] {desc} (match: {match})")
-            output = trim_lines("\n".join(findings)) if findings else trim_lines(res.stdout + ("\n" + res.stderr if res.stderr else ""))
+            if raw_findings:
+                passed = len(findings) == 0
+                output = trim_lines("\n".join(findings)) if findings else ""
+            else:
+                output = trim_lines(res.stdout + ("\n" + res.stderr if res.stderr else ""))
         checks.append({"tool": "gitleaks (secrets)", "passed": passed, "output": output})
         return passed
 
@@ -283,8 +392,9 @@ def run_gosec_on_files(
     cwd: Path,
     checks: list[dict[str, Any]],
     missing_tools: list[str],
+    changed_lines: dict[str, set[int]] | None = None,
 ) -> bool:
-    """Run gosec on touched Go packages and filter findings strictly to changed Go files."""
+    """Run gosec on touched Go packages and filter findings strictly to changed lines."""
     if not shutil.which("gosec"):
         if "gosec" not in missing_tools:
             missing_tools.append("gosec")
@@ -305,7 +415,10 @@ def run_gosec_on_files(
     for issue in report.get("Issues", []):
         issue_file = Path(issue.get("file", "")).resolve()
         if issue_file in target_paths:
-            rel = issue_file.relative_to(cwd)
+            rel = str(issue_file.relative_to(cwd))
+            ln_range = parse_line_range(issue.get("line", ""))
+            if ln_range and not line_in_changed(rel, ln_range[0], ln_range[1], changed_lines):
+                continue
             matched_issues.append(
                 f"{rel}:{issue.get('line', '?')} [{issue.get('rule_id', '')}/{issue.get('severity', '')}] {issue.get('details', '')}"
             )
@@ -318,6 +431,44 @@ def run_gosec_on_files(
             "output": trim_lines("\n".join(matched_issues)) if matched_issues else "",
         }
     )
+    return passed
+
+
+def run_gocognit_on_files(
+    go_files: list[str],
+    cwd: Path,
+    checks: list[dict[str, Any]],
+    missing_tools: list[str],
+    changed_lines: dict[str, set[int]] | None = None,
+) -> bool:
+    """Run gocognit and filter findings to functions touched by changed lines."""
+    if not shutil.which("gocognit"):
+        if "gocognit" not in missing_tools:
+            missing_tools.append("gocognit")
+        return False
+    if not go_files:
+        return True
+
+    res = run_cmd(["gocognit", "-over", "15", *go_files], cwd)
+    raw = res.stdout.strip()
+    if res.returncode == 0 or not raw:
+        checks.append({"tool": "gocognit", "passed": True, "output": ""})
+        return True
+
+    kept: list[str] = []
+    for ln in raw.splitlines():
+        m = re.search(r"\s([^\s:]+):(\d+):(\d+)$", ln.strip())
+        if m:
+            rel_file = m.group(1)
+            fn_start = int(m.group(2))
+            fn_end = find_go_func_end(cwd / rel_file, fn_start)
+            if line_in_changed(rel_file, fn_start, fn_end, changed_lines):
+                kept.append(ln)
+        else:
+            kept.append(ln)
+
+    passed = len(kept) == 0
+    checks.append({"tool": "gocognit", "passed": passed, "output": trim_lines("\n".join(kept)) if kept else ""})
     return passed
 
 
@@ -340,8 +491,57 @@ def parse_go_total_coverage(cover_func_stdout: str) -> float | None:
     return None
 
 
-def run_go_coverage(go_files: list[str], cwd: Path, min_coverage: float) -> dict[str, Any]:
-    """Run go test coverage strictly for packages touched by changed Go files."""
+def compute_go_diff_coverage(
+    cov_file: str,
+    go_files: list[str],
+    changed_lines: dict[str, set[int]] | None,
+) -> tuple[float | None, int, int, list[str]]:
+    """Compute statement coverage strictly over changed Go lines (or changed Go files)."""
+    non_test_files = [f for f in go_files if not f.endswith("_test.go")]
+    if not non_test_files:
+        return None, 0, 0, []
+
+    total_stmts = 0
+    covered_stmts = 0
+    uncovered_blocks: list[str] = []
+
+    for ln in Path(cov_file).read_text(encoding="utf-8", errors="replace").splitlines():
+        if not ln or ln.startswith("mode:"):
+            continue
+        m = re.match(r"^([^:]+):(\d+)\.\d+,(\d+)\.\d+\s+(\d+)\s+(\d+)$", ln.strip())
+        if not m:
+            continue
+        pkg_file = m.group(1)
+        start_ln = int(m.group(2))
+        end_ln = int(m.group(3))
+        stmts = int(m.group(4))
+        count = int(m.group(5))
+
+        matched_rel = next((f for f in non_test_files if pkg_file == f or pkg_file.endswith("/" + f)), None)
+        if not matched_rel:
+            continue
+        if changed_lines is not None and not line_in_changed(matched_rel, start_ln, end_ln, changed_lines):
+            continue
+
+        total_stmts += stmts
+        if count > 0:
+            covered_stmts += stmts
+        else:
+            uncovered_blocks.append(f"{matched_rel}:{start_ln}-{end_ln} ({stmts} stmts)")
+
+    if total_stmts == 0:
+        return None, 0, 0, []
+    pct = round(covered_stmts * 100.0 / total_stmts, 1)
+    return pct, covered_stmts, total_stmts, uncovered_blocks[:20]
+
+
+def run_go_coverage(
+    go_files: list[str],
+    cwd: Path,
+    min_coverage: float,
+    changed_lines: dict[str, set[int]] | None = None,
+) -> dict[str, Any]:
+    """Run go test coverage strictly for changed lines in touched Go files."""
     if not shutil.which("go"):
         return {"tool": "go test", "skipped": True, "reason": "go binary not found"}
     pkgs = sorted({"./" + str(Path(f).parent) if str(Path(f).parent) != "." else "." for f in go_files})
@@ -351,9 +551,17 @@ def run_go_coverage(go_files: list[str], cwd: Path, min_coverage: float) -> dict
         res = run_cmd(["go", "test", f"-coverprofile={cov_file}", *pkgs], cwd)
         if res.returncode != 0:
             return {"tool": "go test", "passed": False, "packages": pkgs, "output": trim_lines(res.stdout + "\n" + res.stderr)}
-        cov_res = run_cmd(["go", "tool", "cover", f"-func={cov_file}"], cwd)
-        total_line = next((ln for ln in reversed(cov_res.stdout.splitlines()) if ln.startswith("total:")), "")
-        pct = parse_go_total_coverage(cov_res.stdout)
+
+        pct, cov_stmts, tot_stmts, uncovered = compute_go_diff_coverage(cov_file, go_files, changed_lines)
+        if pct is None and tot_stmts == 0:
+            return {
+                "tool": "go test",
+                "passed": True,
+                "skipped": True,
+                "packages": pkgs,
+                "reason": "no executable statements in changed Go lines",
+            }
+
         passed = pct is not None and pct >= min_coverage
         result: dict[str, Any] = {
             "tool": "go test",
@@ -361,22 +569,14 @@ def run_go_coverage(go_files: list[str], cwd: Path, min_coverage: float) -> dict
             "packages": pkgs,
             "coverage_pct": pct,
             "min_coverage_pct": min_coverage,
-            "summary": total_line or trim_lines(cov_res.stdout, 10),
+            "covered_statements": cov_stmts,
+            "total_statements": tot_stmts,
+            "summary": f"diff coverage: {pct}% ({cov_stmts}/{tot_stmts} statements)",
         }
         if pct is not None and pct < min_coverage:
-            result["reason"] = f"coverage {pct}% is below required {min_coverage}%"
-            low_funcs: list[tuple[float, str]] = []
-            for ln in cov_res.stdout.splitlines():
-                if ln.startswith("total:") or not ln.strip():
-                    continue
-                m = re.match(r"^(\S+)\s+(\S+)\s+(\d+(?:\.\d+)?)%$", ln.strip())
-                if m:
-                    fn_pct = float(m.group(3))
-                    if fn_pct < min_coverage:
-                        low_funcs.append((fn_pct, f"{m.group(1)} {m.group(2)} ({fn_pct}%)"))
-            if low_funcs:
-                low_funcs.sort(key=lambda x: x[0])
-                result["low_coverage_functions"] = [entry for _, entry in low_funcs[:20]]
+            result["reason"] = f"diff coverage {pct}% is below required {min_coverage}%"
+            if uncovered:
+                result["uncovered_lines"] = uncovered
         return result
     finally:
         Path(cov_file).unlink(missing_ok=True)
@@ -506,6 +706,7 @@ def main() -> int:
         languages = resolve_or_update_languages(config_path, cwd, args.url)
         raw_changed = args.files if args.files is not None else get_changed_files(args.platform, args.target, args.base, cwd)
         changed_files = [f for f in raw_changed if (cwd / f).is_file()]
+        changed_lines = get_changed_lines(args.base, changed_files, cwd)
 
         checks: list[dict[str, Any]] = []
         missing_tools: list[str] = []
@@ -529,10 +730,10 @@ def main() -> int:
                     elif shutil.which("go"):
                         pkgs = sorted({"./" + str(Path(f).parent) if str(Path(f).parent) != "." else "." for f in non_gen_go_files})
                         all_passed &= record_check(checks, missing_tools, "go vet", ["go", "vet", *pkgs], cwd)
-                    all_passed &= record_check(checks, missing_tools, "gocognit", ["gocognit", "-over", "15", *non_gen_go_files], cwd)
+                    all_passed &= run_gocognit_on_files(non_gen_go_files, cwd, checks, missing_tools, changed_lines)
                     all_passed &= record_check(checks, missing_tools, "dupl", ["dupl", "-t", "50", *non_gen_go_files], cwd)
                     if not args.skip_coverage:
-                        cov = run_go_coverage(non_gen_go_files, cwd, args.min_coverage)
+                        cov = run_go_coverage(non_gen_go_files, cwd, args.min_coverage, changed_lines)
                         coverage["go"] = cov
                         if cov.get("passed") is False:
                             all_passed = False
@@ -557,9 +758,9 @@ def main() -> int:
 
             elif lang == "python":
                 if shutil.which("ruff"):
-                    all_passed &= record_check(checks, missing_tools, "ruff", ["ruff", "check", *lang_files], cwd)
+                    all_passed &= record_check(checks, missing_tools, "ruff", ["ruff", "check", *lang_files], cwd, changed_lines=changed_lines)
                 else:
-                    all_passed &= record_check(checks, missing_tools, "flake8", ["flake8", *lang_files], cwd)
+                    all_passed &= record_check(checks, missing_tools, "flake8", ["flake8", *lang_files], cwd, changed_lines=changed_lines)
                 all_passed &= record_check(checks, missing_tools, "radon (complexity)", ["radon", "cc", "-s", "-n", "C", *lang_files], cwd)
                 all_passed &= run_shared_complexity_and_dup(lang_files, cwd, checks, missing_tools)
 
@@ -567,12 +768,12 @@ def main() -> int:
                 cmd = ["swiftlint", "lint", "--quiet"]
                 for f in lang_files:
                     cmd.extend(["--path", f])
-                all_passed &= record_check(checks, missing_tools, "swiftlint", cmd, cwd)
+                all_passed &= record_check(checks, missing_tools, "swiftlint", cmd, cwd, changed_lines=changed_lines)
                 all_passed &= run_shared_complexity_and_dup(lang_files, cwd, checks, missing_tools)
 
             elif lang == "kotlin":
                 if shutil.which("ktlint"):
-                    all_passed &= record_check(checks, missing_tools, "ktlint", ["ktlint", *lang_files], cwd)
+                    all_passed &= record_check(checks, missing_tools, "ktlint", ["ktlint", *lang_files], cwd, changed_lines=changed_lines)
                 elif (cwd / "gradlew").exists():
                     all_passed &= record_check(checks, missing_tools, "gradle detekt", ["./gradlew", "-q", "detekt"], cwd, binary="./gradlew")
                 all_passed &= run_shared_complexity_and_dup(lang_files, cwd, checks, missing_tools)
@@ -580,9 +781,9 @@ def main() -> int:
             elif lang in ("javascript", "typescript"):
                 eslint_bin = "eslint" if shutil.which("eslint") else ("npx" if shutil.which("npx") else None)
                 if eslint_bin == "eslint":
-                    all_passed &= record_check(checks, missing_tools, "eslint", ["eslint", *lang_files], cwd)
+                    all_passed &= record_check(checks, missing_tools, "eslint", ["eslint", *lang_files], cwd, changed_lines=changed_lines)
                 elif eslint_bin == "npx":
-                    all_passed &= record_check(checks, missing_tools, "eslint", ["npx", "--no-install", "eslint", *lang_files], cwd, binary="npx")
+                    all_passed &= record_check(checks, missing_tools, "eslint", ["npx", "--no-install", "eslint", *lang_files], cwd, binary="npx", changed_lines=changed_lines)
                 else:
                     missing_tools.append("eslint")
                 if lang == "typescript" and (cwd / "tsconfig.json").exists() and shutil.which("npx"):
@@ -592,16 +793,30 @@ def main() -> int:
         if args.security and changed_files:
             non_gen_files = [f for f in changed_files if not is_generated_go_file(f)]
             if non_gen_files:
-                all_passed &= record_check(checks, missing_tools, "semgrep (SAST)", ["semgrep", "--config", "auto", "--error", "--quiet", *non_gen_files], cwd)
-                all_passed &= run_gitleaks_on_files(non_gen_files, cwd, checks, missing_tools)
+                all_passed &= record_check(
+                    checks,
+                    missing_tools,
+                    "semgrep (SAST)",
+                    ["semgrep", "--config", "auto", "--error", "--quiet", *non_gen_files],
+                    cwd,
+                    changed_lines=changed_lines,
+                )
+                all_passed &= run_gitleaks_on_files(non_gen_files, cwd, checks, missing_tools, changed_lines)
             if "go" in languages:
                 go_changed = [f for f in files_for("go") if not is_generated_go_file(f)]
                 if go_changed:
-                    all_passed &= run_gosec_on_files(go_changed, cwd, checks, missing_tools)
+                    all_passed &= run_gosec_on_files(go_changed, cwd, checks, missing_tools, changed_lines)
             if "python" in languages:
                 py_files = files_for("python")
                 if py_files:
-                    all_passed &= record_check(checks, missing_tools, "bandit (Python SAST)", ["bandit", "-q", *py_files], cwd)
+                    all_passed &= record_check(
+                        checks,
+                        missing_tools,
+                        "bandit (Python SAST)",
+                        ["bandit", "-q", *py_files],
+                        cwd,
+                        changed_lines=changed_lines,
+                    )
 
         install_hints = {
             tool: TOOL_INSTALL_HINTS[tool]
