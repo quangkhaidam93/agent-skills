@@ -362,17 +362,23 @@ def ensure_dart_pub_get(dart_files: list[str], cwd: Path) -> None:
         pkg_roots.append(cwd)
 
     for root in pkg_roots:
-        if (root / ".dart_tool" / "package_config.json").exists():
-            continue
         try:
             pubspec = (root / "pubspec.yaml").read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        is_flutter = "sdk: flutter" in pubspec or bool(re.search(r"^\s*flutter\s*:", pubspec, re.MULTILINE))
-        if is_flutter and shutil.which("flutter"):
-            run_cmd(["flutter", "pub", "get"], root)
-        elif shutil.which("dart"):
-            run_cmd(["dart", "pub", "get"], root)
+
+        if not (root / ".dart_tool" / "package_config.json").exists():
+            is_flutter = "sdk: flutter" in pubspec or bool(re.search(r"^\s*flutter\s*:", pubspec, re.MULTILINE))
+            if is_flutter and shutil.which("flutter"):
+                run_cmd(["flutter", "pub", "get"], root)
+            elif shutil.which("dart"):
+                run_cmd(["dart", "pub", "get"], root)
+
+        if "build_runner" in pubspec and not (root / ".dart_tool" / "build").exists():
+            if shutil.which("dart"):
+                run_cmd(["dart", "run", "build_runner", "build", "--delete-conflicting-outputs"], root)
+            elif shutil.which("flutter"):
+                run_cmd(["flutter", "pub", "run", "build_runner", "build", "--delete-conflicting-outputs"], root)
 
 
 def run_shared_complexity_and_dup(
