@@ -9,50 +9,45 @@ description: "Use this skill to generate a structured and production-ready Merge
 You are a senior software engineer responsible for generating clear, structured, and production-ready Merge Request (MR) descriptions from git diffs, commit messages, PR notes, or code changes, and optionally preparing an isolated git worktree when given an MR/PR URL.
 
 ## Project Resolution & Worktree Setup
-Delegate repository resolution, `scan_roots` discovery, and worktree setup to the **`project-registry`** skill (`../project-registry/SKILL.md`) using `../project-registry/scripts/resolve_project.py`:
+Delegate repository resolution, `scan_roots` discovery, and worktree setup to the **`project-registry`** skill (`../project-registry/SKILL.md`) using the `project-registry` CLI (single-line, no `python3` wrapper, no unnecessary quotes):
 
 1. **Resolve project:**
    ```bash
-   python3 ../project-registry/scripts/resolve_project.py --url "<MR_OR_REPO_URL>"
+   project-registry resolve --url <MR_OR_REPO_URL>
    ```
 2. **If `"status": "not_found"` and `scanned_roots` is empty (`[]`):**
-   Ask the user for their code root folder (e.g., `~/code`), then run with `--scan-root "<user_code_folder>"` (or use the `project-registry` skill to add `scan_roots`).
+   Ask the user for their code root folder (e.g., `~/code`), then run `project-registry resolve --url <MR_OR_REPO_URL> --scan-root <user_code_folder>` (or use the `project-registry` skill to add `scan_roots`).
 3. **If `"status": "found"`:**
    Always create or reuse an isolated worktree before fetching context or running quality checks:
    ```bash
-   python3 ../project-registry/scripts/resolve_project.py --url "<MR_OR_REPO_URL>" --worktree "<mr-or-branch-name>"
+   project-registry worktree-add --url <MR_OR_REPO_URL> --branch <mr-or-branch-name>
    ```
-   Run `fetch_mr_context.py` and `check-code-quality` inside the returned `worktree_path`.
+   Run `project-registry fetch-mr` and `check-code-quality run` inside the returned `worktree_path`.
    **Cleanup (always):** Once finished (including if stopped early by `MISSING_ISSUE_IN_TITLE` or `Code Quality Gate`), remove the temporary worktree:
    ```bash
-   python3 ../project-registry/scripts/resolve_project.py --url "<MR_OR_REPO_URL>" --remove-worktree "<worktree_path>" --delete-branch
+   project-registry worktree-remove --url <MR_OR_REPO_URL> --target <worktree_path> --delete-branch
    ```
 4. **If still `"status": "not_found"` after scanning:**
-   Present the returned `clone_command` and `suggested_clone_path` to the user. Once cloned, register it with `--register "<cloned_local_path>"`.
+   Present the returned `clone_command` and `suggested_clone_path` to the user. Once cloned, register it with `project-registry register --url <MR_OR_REPO_URL> --path <cloned_local_path>`.
 
 ## Gathering MR/PR Context
-Use `../project-registry/scripts/fetch_mr_context.py` (from the **`project-registry`** skill) to fetch MR/PR metadata and a filtered diff:
+Use `project-registry fetch-mr` (from the **`project-registry`** skill) to fetch MR/PR metadata and a filtered diff:
 
 ```bash
-python3 ../project-registry/scripts/fetch_mr_context.py --platform <gitlab|github|git> --target "<mr-id-or-url>" --cwd "<local_or_worktree_path>"
+project-registry fetch-mr --platform <gitlab|github|git> --target <mr-id-or-url> --cwd <local_or_worktree_path>
 ```
 
 - For `gitlab` / `github`, `--target` can be omitted to inspect the current branch's MR/PR.
-- **Issue check (fail-fast):** `fetch_mr_context.py` checks whether the MR/PR title contains an issue ID or link (without fetching issue details). If it exits with `MISSING_ISSUE_IN_TITLE` (exit code `2`), **stop immediately and inform the user that the MR/PR title is missing an issue**.
-- Pass `--issue-base-url "<url>"` if the project has `issue_base_url` configured so the script outputs a formatted markdown link for `## Issue`.
+- **Issue check (fail-fast):** `project-registry fetch-mr` checks whether the MR/PR title contains an issue ID or link (without fetching issue details). If it exits with `MISSING_ISSUE_IN_TITLE` (exit code `2`), **stop immediately and inform the user that the MR/PR title is missing an issue**.
+- Pass `--issue-base-url <url>` if the project has `issue_base_url` configured so the script outputs a formatted markdown link for `## Issue`.
 - If `glab` or `gh` fails due to authentication or missing CLI, ask the user to check `glab auth status` / `gh auth status` instead of guessing the changes.
 - Use `--platform git --base <target-branch>` as a local fallback when no remote MR/PR exists yet.
 
 ## Code Quality Gate
-Before generating the MR description, run the **`check-code-quality`** skill (`../check-code-quality/scripts/run_quality_checks.py`) strictly on the MR's changed files:
+Before generating the MR description, run **`check-code-quality run`** strictly on the MR's changed files:
 
 ```bash
-python3 ../check-code-quality/scripts/run_quality_checks.py \
-  --cwd "<local_or_worktree_path>" \
-  --url "<MR_OR_REPO_URL>" \
-  --platform <gitlab|github|git> \
-  --target "<mr-id-or-url>" \
-  --base "<target-branch>"
+check-code-quality run --cwd <local_or_worktree_path> --url <MR_OR_REPO_URL> --platform <gitlab|github|git> --target <mr-id-or-url> --base <target-branch>
 ```
 
 - **Fail-fast gate:** If any linter check fails, duplicate code check fails, or Go/Java test coverage is `< 90%` (`"passed": false`), **clean up the temporary worktree, stop immediately, report the failing checks/coverage to the user, and do NOT generate the MR description**.
@@ -130,5 +125,5 @@ Only use the following predefined headers underneath each numbered change:
    - `Added or updated unit/integration tests.`: Mark `[x]` if test files were added or updated in the MR diff; otherwise `[ ]`.
    - `No remaining debug logs, comments, or TODOs.`: Mark `[x]` if added lines in the MR diff have no debug logs (e.g., `console.log`, `fmt.Println`, `print`, `debugger`), commented-out code, or `TODO`/`FIXME`; otherwise `[ ]`.
    - `Written service/feature documentation.`: Mark `[x]` if docs/README/API docs were added or updated in the MR diff; otherwise `[ ]`.
-   - `Code follows project style and linter rules.`: Mark `[x]` only when `../check-code-quality/scripts/run_quality_checks.py` (from **`check-code-quality`**) returns `"passed": true` **and** `"all_tools_available": true` (`missing_tools` is empty).
+   - `Code follows project style and linter rules.`: Mark `[x]` only when `check-code-quality run` returns `"passed": true` **and** `"all_tools_available": true` (`missing_tools` is empty).
    - `Self-tested.`: Leave `[ ]` for the author unless self-testing was directly verified in this session.

@@ -504,7 +504,19 @@ def register_project(
     return {"status": "registered", "config_path": str(config_path), "project_key": key, "entry": entry}
 
 
-def main() -> int:
+SUBCOMMANDS = {
+    "list",
+    "add-root",
+    "remove-root",
+    "register",
+    "resolve",
+    "worktree-add",
+    "worktree-remove",
+    "fetch-mr",
+}
+
+
+def _build_legacy_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Resolve MR/PR URL and manage shared project registry.")
     parser.add_argument("--url", help="MR/PR URL or git repository URL")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to projects.json")
@@ -518,7 +530,79 @@ def main() -> int:
     parser.add_argument("--remove-scan-root", help="Remove a folder from scan_roots in projects.json")
     parser.add_argument("--index", action="store_true", help="With --add-scan-root, index all git repos found")
     parser.add_argument("--list-registry", action="store_true", help="Print scan_roots and registered projects")
-    args = parser.parse_args()
+    return parser
+
+
+def _parse_subcommand_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="project-registry", description="Manage project registry, worktrees, and MR context.")
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_list = sub.add_parser("list", help="Print scan_roots and registered projects")
+    p_list.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to projects.json")
+
+    p_add = sub.add_parser("add-root", help="Add a folder to scan_roots")
+    p_add.add_argument("--path", required=True, help="Folder path to add")
+    p_add.add_argument("--index", action="store_true", help="Index all git repos found")
+    p_add.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to projects.json")
+
+    p_rm = sub.add_parser("remove-root", help="Remove a folder from scan_roots")
+    p_rm.add_argument("--path", required=True, help="Folder path to remove")
+    p_rm.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to projects.json")
+
+    p_reg = sub.add_parser("register", help="Register an existing local clone path")
+    p_reg.add_argument("--url", required=True, help="MR/PR URL or git repository URL")
+    p_reg.add_argument("--path", required=True, help="Local repository path")
+    p_reg.add_argument("--base", help="Default base branch")
+    p_reg.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to projects.json")
+
+    p_res = sub.add_parser("resolve", help="Resolve MR/PR or repository URL to local repo")
+    p_res.add_argument("--url", required=True, help="MR/PR URL or git repository URL")
+    p_res.add_argument("--scan-root", help="Code root folder to scan if not registered")
+    p_res.add_argument("--base", help="Default base branch")
+    p_res.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to projects.json")
+
+    p_wt_add = sub.add_parser("worktree-add", help="Create or reuse an isolated git worktree")
+    p_wt_add.add_argument("--url", required=True, help="MR/PR URL or git repository URL")
+    p_wt_add.add_argument("--branch", required=True, help="Branch name for the worktree")
+    p_wt_add.add_argument("--base", help="Base branch when creating a new worktree branch")
+    p_wt_add.add_argument("--scan-root", help="Code root folder to scan if not registered")
+    p_wt_add.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to projects.json")
+
+    p_wt_rm = sub.add_parser("worktree-remove", help="Remove a git worktree")
+    p_wt_rm.add_argument("--url", required=True, help="MR/PR URL or git repository URL")
+    p_wt_rm.add_argument("--target", required=True, help="Worktree path or branch name to remove")
+    p_wt_rm.add_argument("--delete-branch", action="store_true", help="Also delete the local branch")
+    p_wt_rm.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to projects.json")
+
+    parsed = parser.parse_args(argv)
+    # Normalize into the same namespace attributes used by main()
+    return argparse.Namespace(
+        config=parsed.config,
+        list_registry=(parsed.subcommand == "list"),
+        add_scan_root=parsed.path if parsed.subcommand == "add-root" else None,
+        index=getattr(parsed, "index", False),
+        remove_scan_root=parsed.path if parsed.subcommand == "remove-root" else None,
+        url=getattr(parsed, "url", None),
+        register=parsed.path if parsed.subcommand == "register" else None,
+        scan_root=getattr(parsed, "scan_root", None),
+        base=getattr(parsed, "base", None),
+        worktree=parsed.branch if parsed.subcommand == "worktree-add" else None,
+        remove_worktree=parsed.target if parsed.subcommand == "worktree-remove" else None,
+        delete_branch=getattr(parsed, "delete_branch", False),
+    )
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if argv and argv[0] == "fetch-mr":
+        fetch_script = Path(__file__).resolve().parent / "fetch_mr_context.py"
+        return subprocess.run([sys.executable, str(fetch_script), *argv[1:]], check=False).returncode
+
+    if not argv or argv[0] in SUBCOMMANDS or argv[0] in ("-h", "--help"):
+        args = _parse_subcommand_args(argv)
+    else:
+        parser = _build_legacy_parser()
+        args = parser.parse_args(argv)
 
     config_path = Path(os.path.expanduser(args.config))
     try:

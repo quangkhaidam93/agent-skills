@@ -430,7 +430,10 @@ def cleanup_temp_worktree(url: str, worktree_path: Path, config_path: Path) -> N
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run MR-scoped linters & Go/Java test coverage.")
+    argv = sys.argv[1:]
+    if argv and argv[0] == "run":
+        argv = argv[1:]
+    parser = argparse.ArgumentParser(prog="check-code-quality run", description="Run MR-scoped linters & Go/Java test coverage.")
     parser.add_argument("--cwd", help="Local repo or worktree directory (omit with --url for standalone auto-worktree)")
     parser.add_argument("--url", help="MR/PR or repo URL (to look up/update languages or auto-create worktree)")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to projects.json")
@@ -441,7 +444,7 @@ def main() -> int:
     parser.add_argument("--min-coverage", type=float, default=90.0, help="Minimum required coverage %% for Go/Java (default: 90.0)")
     parser.add_argument("--security", action="store_true", help="Also run SAST & secret scanners (semgrep, gitleaks, gosec, bandit)")
     parser.add_argument("--skip-coverage", action="store_true", help="Skip Go/Java test coverage")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if not args.cwd and not args.url:
         parser.error("Either --cwd or --url is required")

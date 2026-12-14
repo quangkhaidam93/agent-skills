@@ -1,0 +1,22 @@
+{
+  "commands": [
+    {
+      "name": "project-registry",
+      "skill": "project-registry",
+      "script": "scripts/resolve_project.py",
+      "description": "Manage project registry, isolated git worktrees, and MR context"
+    },
+    {
+      "name": "check-code-quality",
+      "skill": "check-code-quality",
+      "script": "scripts/run_quality_checks.py",
+      "description": "Run MR-scoped linters, complexity/duplicate checks, and coverage"
+    },
+    {
+      "name": "code-reviewer",
+      "skill": "code-reviewer",
+      "script": "scripts/code_reviewer_cli.py",
+      "description": "Prepare review diffs, check env sync, and export Markdown review tables"
+    }
+  ]
+}

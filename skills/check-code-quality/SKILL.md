@@ -17,21 +17,16 @@ description: "Use this skill whenever running local static code analysis, linter
 | **Kotlin** | `ktlint` / `./gradlew detekt` | `lizard` · `jscpd` | — |
 | **JS / TS** | `eslint` · `tsc --noEmit` (TS) | `lizard` · `jscpd` | — |
 
-> Script paths below are relative to this skill's directory.
+> Use the `check-code-quality run` command directly (installed in `~/.local/bin`, single-line, no `python3` wrapper, no unnecessary quotes).
 
 ## Running checks
 
 ```bash
 # 1. Called from another skill (caller already manages the worktree via --cwd):
-python3 scripts/run_quality_checks.py \
-  --cwd "<worktree_path>" \
-  --url "<MR_OR_REPO_URL>" \
-  --platform <gitlab|github|git> \
-  --target "<mr-id-or-url>" \
-  --base "<target-branch>"
+check-code-quality run --cwd <worktree_path> --url <MR_OR_REPO_URL> --platform <gitlab|github|git> --target <mr-id-or-url> --base <target-branch>
 
 # 2. Invoked standalone with an MR/PR URL (auto-creates worktree & removes it when done):
-python3 scripts/run_quality_checks.py --url "<MR_OR_PR_URL>" --base "<target-branch>"
+check-code-quality run --url <MR_OR_PR_URL> --base <target-branch>
 ```
 
 - **Worktree behavior:** When `--cwd` is passed (e.g., from `mr-changes-generator` or `code-reviewer`), no new worktree is created. When invoked standalone with `--url` (and `--cwd` omitted), `run_quality_checks.py` automatically creates a temporary worktree, runs all checks inside it, and deletes the worktree + temporary branch when finished.
