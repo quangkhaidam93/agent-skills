@@ -13,6 +13,7 @@ Shared repository state lives in `~/.config/agent-skills/projects.json` (schema 
 | **Add** & index a code folder | `python3 scripts/resolve_project.py --add-scan-root "<folder>" --index` |
 | **Resolve** MR/PR URL to local repo | `python3 scripts/resolve_project.py --url "<url>"` |
 | **Setup** isolated worktree | `python3 scripts/resolve_project.py --url "<url>" --worktree "<branch>"` |
+| **Cleanup** worktree | `python3 scripts/resolve_project.py --url "<url>" --remove-worktree "<path-or-branch>" --delete-branch` |
 | **Fetch** MR/PR metadata & clean diff | `python3 scripts/fetch_mr_context.py --platform <gitlab\|github\|git> --target "<id-or-url>"` |
 
 > Script paths below are relative to this skill's directory.

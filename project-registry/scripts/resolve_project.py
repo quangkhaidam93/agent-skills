@@ -213,6 +213,38 @@ def list_repo_remotes(repo_path: Path) -> list[str]:
     return remotes
 
 
+def detect_languages(repo_path: Path) -> list[str]:
+    """Detect primary programming languages in a local repository from marker files."""
+    langs: list[str] = []
+    if (repo_path / "go.mod").exists():
+        langs.append("go")
+    if (repo_path / "pubspec.yaml").exists():
+        langs.append("dart")
+    if (repo_path / "pyproject.toml").exists() or (repo_path / "requirements.txt").exists() or (repo_path / "setup.py").exists():
+        langs.append("python")
+    if (repo_path / "Package.swift").exists() or any(repo_path.glob("*.xcodeproj")) or any(repo_path.glob("*.xcworkspace")):
+        langs.append("swift")
+    if (repo_path / "tsconfig.json").exists():
+        langs.append("typescript")
+    elif (repo_path / "package.json").exists():
+        langs.append("javascript")
+    if (repo_path / "pom.xml").exists():
+        langs.append("java")
+    if (repo_path / "build.gradle.kts").exists() or (repo_path / "settings.gradle.kts").exists():
+        if any(repo_path.rglob("*.kt")):
+            langs.append("kotlin")
+        if any(repo_path.rglob("*.java")) and "java" not in langs:
+            langs.append("java")
+        if "kotlin" not in langs and "java" not in langs:
+            langs.append("kotlin")
+    elif (repo_path / "build.gradle").exists():
+        if any(repo_path.rglob("*.kt")):
+            langs.append("kotlin")
+        if "java" not in langs:
+            langs.append("java")
+    return langs
+
+
 def walk_git_repos(scan_root: Path, max_depth: int = 5) -> list[tuple[Path, list[str]]]:
     """Walk scan_root and collect (repo_path, remotes) for all git repos found."""
     root = scan_root.expanduser().resolve()
@@ -285,6 +317,7 @@ def add_scan_root(
                 "local_path": str(repo_path),
                 "remotes": remotes,
                 "default_base_branch": existing.get("default_base_branch", "main"),
+                "languages": existing.get("languages") or detect_languages(repo_path),
             }
             if "worktree_root" in existing:
                 entry["worktree_root"] = existing["worktree_root"]
@@ -365,6 +398,15 @@ def ensure_worktree(
         cmd = ["worktree", "add", str(wt_path), branch]
     elif remote_branch_exists:
         cmd = ["worktree", "add", "--track", "-b", branch, str(wt_path), f"origin/{branch}"]
+    elif parsed.get("mr_id") and parsed.get("platform") in ("gitlab", "github"):
+        mr_id = parsed["mr_id"]
+        remote_ref = f"refs/merge-requests/{mr_id}/head" if parsed["platform"] == "gitlab" else f"refs/pull/{mr_id}/head"
+        fetch_mr = run_git(local_path, ["fetch", "origin", f"{remote_ref}:refs/heads/{branch}"])
+        if fetch_mr.returncode == 0:
+            cmd = ["worktree", "add", str(wt_path), branch]
+        else:
+            base = base_branch or entry.get("default_base_branch") or "main"
+            cmd = ["worktree", "add", "-b", branch, str(wt_path), f"origin/{base}"]
     else:
         base = base_branch or entry.get("default_base_branch") or "main"
         cmd = ["worktree", "add", "-b", branch, str(wt_path), f"origin/{base}"]
@@ -374,6 +416,62 @@ def ensure_worktree(
         return {"worktree_error": add_res.stderr.strip() or add_res.stdout.strip()}
 
     return {"worktree_path": str(wt_path), "worktree_reused": False}
+
+
+def remove_worktree(
+    local_path: Path,
+    target: str,
+    delete_branch: bool = False,
+) -> dict[str, Any]:
+    """Remove a git worktree (by path or branch name) and optionally delete its local branch."""
+    target_path = Path(os.path.expanduser(target))
+    branch_name: str | None = None
+    wt_path: Path | None = None
+
+    res = run_git(local_path, ["worktree", "list", "--porcelain"])
+    if res.returncode == 0:
+        cur_wt: str | None = None
+        cur_branch: str | None = None
+        for line in res.stdout.splitlines():
+            if line.startswith("worktree "):
+                cur_wt = line.split(" ", 1)[1].strip()
+                cur_branch = None
+            elif line.startswith("branch "):
+                cur_branch = line.split(" ", 1)[1].strip().removeprefix("refs/heads/")
+            elif line.strip() == "" and cur_wt:
+                if Path(cur_wt).resolve() == target_path.resolve() or cur_branch == target:
+                    wt_path = Path(cur_wt)
+                    branch_name = cur_branch
+                    break
+                cur_wt = None
+        if not wt_path and cur_wt:
+            if Path(cur_wt).resolve() == target_path.resolve() or cur_branch == target:
+                wt_path = Path(cur_wt)
+                branch_name = cur_branch
+
+    if not wt_path:
+        wt_path = target_path
+
+    if wt_path.resolve() == local_path.resolve():
+        raise ValueError("Refusing to remove the main repository working tree")
+
+    if wt_path.exists():
+        rm_res = run_git(local_path, ["worktree", "remove", "--force", str(wt_path)])
+        if rm_res.returncode != 0:
+            raise RuntimeError(rm_res.stderr.strip() or rm_res.stdout.strip() or "git worktree remove failed")
+
+    run_git(local_path, ["worktree", "prune"])
+
+    branch_deleted = False
+    if delete_branch and branch_name:
+        del_res = run_git(local_path, ["branch", "-D", branch_name])
+        branch_deleted = del_res.returncode == 0
+
+    return {
+        "status": "worktree_removed",
+        "removed_worktree": str(wt_path),
+        "branch_deleted": branch_name if branch_deleted else None,
+    }
 
 
 def register_project(
@@ -391,10 +489,12 @@ def register_project(
     remotes = list_repo_remotes(local_path) or [parsed["https_remote"]]
     key = parsed["repo_slug"]
     existing = registry["projects"].get(key, {})
+    languages = existing.get("languages") or detect_languages(local_path)
     entry = {
         "local_path": str(local_path),
         "remotes": remotes,
         "default_base_branch": base_branch or existing.get("default_base_branch", "main"),
+        "languages": languages,
     }
     if "worktree_root" in existing:
         entry["worktree_root"] = existing["worktree_root"]
@@ -409,6 +509,8 @@ def main() -> int:
     parser.add_argument("--url", help="MR/PR URL or git repository URL")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to projects.json")
     parser.add_argument("--worktree", help="Branch name to create/reuse a git worktree for")
+    parser.add_argument("--remove-worktree", help="Worktree path or branch name to remove")
+    parser.add_argument("--delete-branch", action="store_true", help="With --remove-worktree, also delete the local branch")
     parser.add_argument("--base", help="Base branch when creating a new worktree branch")
     parser.add_argument("--scan-root", help="Code root folder to scan (and save to scan_roots if found)")
     parser.add_argument("--register", help="Register an existing local clone path into projects.json")
@@ -459,6 +561,11 @@ def main() -> int:
         if entry and entry.get("local_path"):
             local_path = Path(os.path.expanduser(entry["local_path"]))
             if local_path.is_dir():
+                if not entry.get("languages"):
+                    detected = detect_languages(local_path)
+                    if detected:
+                        entry["languages"] = detected
+                        save_registry(config_path, registry)
                 result: dict[str, Any] = {
                     "status": "found",
                     "config_path": str(config_path),
@@ -467,7 +574,11 @@ def main() -> int:
                     "platform": parsed["platform"],
                     "mr_id": parsed["mr_id"],
                     "default_base_branch": entry.get("default_base_branch", "main"),
+                    "languages": entry.get("languages", []),
                 }
+                if args.remove_worktree:
+                    print(json.dumps(remove_worktree(local_path, args.remove_worktree, args.delete_branch), indent=2))
+                    return 0
                 if args.worktree:
                     result.update(ensure_worktree(local_path, entry, parsed, args.worktree, args.base))
                 print(json.dumps(result, indent=2))

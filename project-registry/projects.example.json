@@ -13,7 +13,8 @@
       ],
       "default_base_branch": "main",
       "worktree_root": "~/code/.worktrees/auth-service",
-      "issue_base_url": "https://jira.example.com/browse/"
+      "issue_base_url": "https://jira.example.com/browse/",
+      "languages": ["go"]
     },
     "github.com/quangkhaidam93/agent-skills": {
       "local_path": "~/code/side-projects/quangkhaidam93/agent-skills",

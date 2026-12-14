@@ -11,6 +11,7 @@ import argparse
 import fnmatch
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -35,8 +36,19 @@ JIRA_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b")
 HASH_ISSUE_RE = re.compile(r"(?:^|[\s(\[])(#\d+)\b")
 
 
+CLI_INSTALL_HINTS = {
+    "glab": "brew install glab && glab auth login",
+    "gh": "brew install gh && gh auth login",
+    "git": "brew install git",
+}
+
+
 def run_cmd(cmd: list[str], cwd: str | None = None) -> subprocess.CompletedProcess[str]:
-    """Run a CLI command and capture output."""
+    """Run a CLI command and capture output (fail-fast with install hint if missing)."""
+    exe = cmd[0]
+    if not shutil.which(exe):
+        hint = CLI_INSTALL_HINTS.get(exe, f"Install `{exe}` and ensure it is in PATH")
+        raise RuntimeError(f"MISSING_TOOL: `{exe}` is not installed. Install with: {hint}")
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=False)
 
 
