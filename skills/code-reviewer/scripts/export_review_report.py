@@ -44,36 +44,61 @@ def build_report(payload: dict[str, Any]) -> str:
         counts[sev] += 1
 
     scope = payload.get("scope", "Code Review")
+    status = payload.get("status", "Completed")
+    gate_status = payload.get("gate_status", "Passed")
     files_reviewed = payload.get("files_reviewed", 0)
     skipped_generated = payload.get("skipped_generated", 0)
+    worktree_cleanup = payload.get("worktree_cleanup")
+    passing_checks: list[str] = payload.get("passing_checks", [])
+    failing_checks: list[str] = payload.get("failing_checks", [])
+    notes: list[str] = payload.get("notes", [])
 
     lines = [
         "# Code Review Report",
         "",
         "## Review Summary",
         f"- **Scope:** {scope}",
+        f"- **Status:** {status}",
         f"- **Files Reviewed:** {files_reviewed} (skipped {skipped_generated} generated files)",
+        f"- **Quality & Security Gate:** {gate_status}",
         (
             f"- **Total Issues:** {len(sorted_findings)} "
             f"(`Critical`: {counts['Critical']} | `High`: {counts['High']} | "
             f"`Medium`: {counts['Medium']} | `Low`: {counts['Low']})"
         ),
-        "",
-        "## Findings (Sorted by Severity)",
-        "",
-        "| Severity | Location | Issue | Recommended Fix |",
-        "|---|---|---|---|",
     ]
+    if worktree_cleanup:
+        lines.append(f"- **Worktree Cleanup:** {worktree_cleanup}")
+
+    lines.extend(
+        [
+            "",
+            "## Findings (Sorted by Severity)",
+            "",
+            "| Severity | Check / Category | Location | Issue | Recommended Fix |",
+            "|---|---|---|---|---|",
+        ]
+    )
 
     if not sorted_findings:
-        lines.append("| None | - | No issues found. | - |")
+        lines.append("| None | - | - | No issues found. | - |")
     else:
         for item in sorted_findings:
             sev = normalize_severity(str(item.get("severity", "Low")))
+            cat = escape_cell(item.get("category", "Code Review"))
             loc = f"`{escape_cell(item.get('location', '-'))}`"
             issue = escape_cell(item.get("issue", ""))
             fix = escape_cell(item.get("fix", ""))
-            lines.append(f"| {sev} | {loc} | {issue} | {fix} |")
+            lines.append(f"| {sev} | `{cat}` | {loc} | {issue} | {fix} |")
+
+    if passing_checks or failing_checks or notes:
+        lines.extend(["", "## Checks Overview"])
+        if failing_checks:
+            lines.append(f"- **Failing:** {', '.join(f'`{escape_cell(c)}`' for c in failing_checks)}")
+        if passing_checks:
+            lines.append(f"- **Passing:** {', '.join(f'`{escape_cell(c)}`' for c in passing_checks)}")
+        for note in notes:
+            lines.append(f"- **Note:** {escape_cell(note)}")
 
     lines.append("")
     return "\n".join(lines)

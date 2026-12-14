@@ -36,7 +36,10 @@ Offload all git/CLI discovery, generated-file filtering, static checks, sorting,
    ```bash
    check-code-quality run --cwd <cwd> --files <review_files> --base <base_branch> --security
    ```
-   - **Fail-fast:** if `"passed": false`, **stop immediately** and report the failing linter/duplicate/coverage/security results to the user without proceeding to Phase 2.
+   - **Fail-fast:** if `"passed": false`, **stop immediately without proceeding to Phase 2**:
+     1. Before removing the temporary worktree, inspect the offending lines in `<cwd>` for each failing check (`checks` and `coverage.low_coverage_functions`) so you can pinpoint the exact code and provide a concrete `Recommended Fix`.
+     2. Remove the temporary worktree (if one was created).
+     3. Format and return the report using `code-reviewer export` (with `"status": "Stopped at Phase 1 (Fail-Fast)"`, `"gate_status": "Failed"`, `passing_checks`, `failing_checks`, and `worktree_cleanup`) so the output strictly follows the **Unified Output Template** below.
    - **Missing tools:** if `missing_tools` is non-empty, show `install_hints` from the JSON output to the user.
 
 ## Phase 2 — Env config sync & review non-generated changes
@@ -59,13 +62,45 @@ Classify every finding as:
 
 ## Phase 3 — Format & optional table file export
 
-Write your findings JSON (`{"scope": ..., "files_reviewed": ..., "skipped_generated": ..., "findings": [...]}`) to a scratch file (e.g. `/tmp/review_findings.json`) and pass `--input` (avoid `<< 'EOF'` heredocs):
+Write your findings JSON to a scratch file (e.g. `/tmp/review_findings.json`) and pass `--input` (avoid `<< 'EOF'` heredocs):
+
+```json
+{
+  "scope": "MR !184 (https://...)",
+  "status": "Completed",
+  "gate_status": "Passed",
+  "files_reviewed": 12,
+  "skipped_generated": 3,
+  "worktree_cleanup": "Removed /path/to/worktree (branch mr-184)",
+  "passing_checks": ["go vet", "gocognit", "dupl", "semgrep (SAST)", "gitleaks (secrets)", "gosec (Go SAST)", "go test (92.4%)"],
+  "failing_checks": [],
+  "notes": [],
+  "findings": [
+    {
+      "severity": "High",
+      "category": "gosec (G115)",
+      "location": "internal/services/recovermoney/recall_unfreeze_balance.go:80-82",
+      "issue": "Integer overflow conversion `int -> int32` on `int32(amount)`",
+      "fix": "Validate bounds (`amount <= math.MaxInt32 && amount >= math.MinInt32`) or use `int64` before casting."
+    }
+  ]
+}
+```
 
 ```bash
 code-reviewer export --input /tmp/review_findings.json
 ```
 
 - **When user asks to save/export a table file:** add `--output <cwd>/code-review-report.md` (or user-specified path).
+
+## Output Format (Unified Template)
+
+Always present the final report to the user using the exact Markdown structure produced by `code-reviewer export` (for **both** Phase 1 Fail-Fast and Phase 3 Completed reviews) to keep every report consistent:
+
+- **`# Code Review Report`**
+- **`## Review Summary`**: `Scope`, `Status` (`Stopped at Phase 1 (Fail-Fast)` or `Completed`), `Files Reviewed`, `Quality & Security Gate`, `Total Issues`, and `Worktree Cleanup` (when applicable).
+- **`## Findings (Sorted by Severity)`**: table with columns `Severity | Check / Category | Location | Issue | Recommended Fix`. Every finding MUST specify an exact `file:line` (or `package` / `file:line-range`) and a concrete, actionable `Recommended Fix` (never leave `Location` vague or `Recommended Fix` blank).
+- **`## Checks Overview`**: `Failing`, `Passing`, and any `Note` items (e.g., `dupl` advisory blocks or `env-sync` value-only notes).
 
 ## Cleanup worktree
 

@@ -241,9 +241,31 @@ def run_gitleaks_on_files(files: list[str], cwd: Path, checks: list[dict[str, An
                 dst = tmp_root / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
-        res = run_cmd(["gitleaks", "detect", "--source", str(tmp_root), "--no-git", "--redact"], cwd)
+        res = run_cmd(
+            ["gitleaks", "detect", "--source", str(tmp_root), "--no-git", "--redact", "--report-format", "json", "--report-path", "-"],
+            cwd,
+        )
         passed = res.returncode == 0
-        output = "" if passed else trim_lines(res.stdout + ("\n" + res.stderr if res.stderr else ""))
+        output = ""
+        if not passed:
+            resolved_tmp = tmp_root.resolve()
+            findings: list[str] = []
+            try:
+                raw_findings = json.loads(res.stdout) if res.stdout.strip().startswith("[") else []
+            except json.JSONDecodeError:
+                raw_findings = []
+            for item in raw_findings:
+                raw_file = item.get("File", "")
+                try:
+                    rel_path = str(Path(raw_file).resolve().relative_to(resolved_tmp))
+                except ValueError:
+                    rel_path = raw_file.replace(str(tmp_root) + "/", "").replace(str(resolved_tmp) + "/", "")
+                line = item.get("StartLine", "?")
+                rule = item.get("RuleID", "secret")
+                desc = item.get("Description", "Secret detected")
+                match = item.get("Match", "REDACTED")
+                findings.append(f"{rel_path}:{line} [{rule}] {desc} (match: {match})")
+            output = trim_lines("\n".join(findings)) if findings else trim_lines(res.stdout + ("\n" + res.stderr if res.stderr else ""))
         checks.append({"tool": "gitleaks (secrets)", "passed": passed, "output": output})
         return passed
 
@@ -335,6 +357,18 @@ def run_go_coverage(go_files: list[str], cwd: Path, min_coverage: float) -> dict
         }
         if pct is not None and pct < min_coverage:
             result["reason"] = f"coverage {pct}% is below required {min_coverage}%"
+            low_funcs: list[tuple[float, str]] = []
+            for ln in cov_res.stdout.splitlines():
+                if ln.startswith("total:") or not ln.strip():
+                    continue
+                m = re.match(r"^(\S+)\s+(\S+)\s+(\d+(?:\.\d+)?)%$", ln.strip())
+                if m:
+                    fn_pct = float(m.group(3))
+                    if fn_pct < min_coverage:
+                        low_funcs.append((fn_pct, f"{m.group(1)} {m.group(2)} ({fn_pct}%)"))
+            if low_funcs:
+                low_funcs.sort(key=lambda x: x[0])
+                result["low_coverage_functions"] = [entry for _, entry in low_funcs[:20]]
         return result
     finally:
         Path(cov_file).unlink(missing_ok=True)
