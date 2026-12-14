@@ -717,7 +717,12 @@ def main() -> int:
             exts = LANG_EXTENSIONS.get(lang, ())
             return [f for f in changed_files if f.endswith(exts)]
 
-        for lang in languages:
+        run_languages = list(languages)
+        for extra_lang in LANG_EXTENSIONS:
+            if extra_lang not in run_languages and files_for(extra_lang):
+                run_languages.append(extra_lang)
+
+        for lang in run_languages:
             lang_files = files_for(lang)
             if not lang_files:
                 continue
@@ -829,7 +834,7 @@ def main() -> int:
         print(
             json.dumps(
                 {
-                    "languages": languages,
+                    "languages": run_languages,
                     "changed_files": changed_files,
                     "checks": checks,
                     "coverage": coverage,
