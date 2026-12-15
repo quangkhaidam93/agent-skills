@@ -267,6 +267,31 @@ def trim_lines(text: str, limit: int = 30) -> str:
     return "\n".join(lines[:limit]) + f"\n... ({len(lines) - limit} more lines)"
 
 
+def normalize_diag_path(raw_path: str, cwd: Path) -> str:
+    """Normalize a diagnostic file path to be relative to cwd."""
+    cleaned = raw_path.strip()
+    if cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    p = Path(cleaned)
+    if p.is_absolute():
+        try:
+            return str(p.resolve().relative_to(cwd.resolve()))
+        except ValueError:
+            return cleaned
+    return cleaned
+
+
+def extract_diag_location(line: str, cwd: Path) -> tuple[str, int] | None:
+    """Extract (rel_path, line_no) from common linter/compiler diagnostic lines."""
+    m = re.search(r"(?:^|\s|\[ERROR\]\s*|\[WARN\]\s*)(?:\./)?([^\s:()]+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?\b", line)
+    if m:
+        return normalize_diag_path(m.group(1), cwd), int(m.group(2))
+    m_tsc = re.match(r"^\s*([^\s(]+\.tsx?)\((\d+),\d+\):", line)
+    if m_tsc:
+        return normalize_diag_path(m_tsc.group(1), cwd), int(m_tsc.group(2))
+    return None
+
+
 def record_check(
     checks: list[dict[str, Any]],
     missing_tools: list[str],
@@ -290,11 +315,10 @@ def record_check(
         kept: list[str] = []
         matched_any_line_diag = False
         for ln in combined.splitlines():
-            m = re.match(r"^\s*(?:\./)?([^\s:]+):(\d+)(?::\d+)?\b", ln)
-            if m:
+            loc = extract_diag_location(ln, cwd)
+            if loc:
                 matched_any_line_diag = True
-                rel = m.group(1)
-                ln_no = int(m.group(2))
+                rel, ln_no = loc
                 if line_in_changed(rel, ln_no, ln_no, changed_lines):
                     kept.append(ln)
         if matched_any_line_diag:
@@ -310,8 +334,9 @@ def run_jscpd_on_files(
     cwd: Path,
     checks: list[dict[str, Any]],
     missing_tools: list[str],
+    changed_lines: dict[str, set[int]] | None = None,
 ) -> bool:
-    """Run jscpd with backward-compatible --exit-code / --exitCode flag detection."""
+    """Run jscpd with backward-compatible --exit-code / --exitCode and diff-line filtering."""
     if shutil.which("jscpd"):
         base_cmd = ["jscpd"]
     elif shutil.which("npx"):
@@ -330,14 +355,41 @@ def run_jscpd_on_files(
     else:
         exit_flag = "--exit-code"
 
-    res = run_cmd([*base_cmd, "--silent", exit_flag, "1", *files], cwd)
-    combined = res.stdout + ("\n" + res.stderr if res.stderr else "")
-    if res.returncode != 0 and any(tok in combined.lower() for tok in ("unknown option", "unknown argument", "error: unknown")):
-        alt_flag = "--exitCode" if exit_flag == "--exit-code" else "--exit-code"
-        res = run_cmd([*base_cmd, "--silent", alt_flag, "1", *files], cwd)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        cmd = [*base_cmd, "--silent", "--reporters", "json", "--output", tmp_dir, exit_flag, "1", *files]
+        res = run_cmd(cmd, cwd)
         combined = res.stdout + ("\n" + res.stderr if res.stderr else "")
+        if res.returncode != 0 and any(tok in combined.lower() for tok in ("unknown option", "unknown argument", "error: unknown")):
+            alt_flag = "--exitCode" if exit_flag == "--exit-code" else "--exit-code"
+            cmd = [*base_cmd, "--silent", "--reporters", "json", "--output", tmp_dir, alt_flag, "1", *files]
+            res = run_cmd(cmd, cwd)
+            combined = res.stdout + ("\n" + res.stderr if res.stderr else "")
 
-    passed = res.returncode == 0
+        passed = res.returncode == 0
+        report_file = Path(tmp_dir) / "jscpd-report.json"
+        if not passed and changed_lines is not None and report_file.is_file():
+            try:
+                report = json.loads(report_file.read_text(encoding="utf-8"))
+                dups = report.get("duplicates", [])
+                kept_dups: list[str] = []
+                for dup in dups:
+                    f1 = dup.get("firstFile", {})
+                    f2 = dup.get("secondFile", {})
+                    p1 = normalize_diag_path(f1.get("name", ""), cwd)
+                    p2 = normalize_diag_path(f2.get("name", ""), cwd)
+                    s1 = int(f1.get("startLoc", {}).get("line", 0) or 0)
+                    e1 = int(f1.get("endLoc", {}).get("line", s1) or s1)
+                    s2 = int(f2.get("startLoc", {}).get("line", 0) or 0)
+                    e2 = int(f2.get("endLoc", {}).get("line", s2) or s2)
+                    if (s1 > 0 and line_in_changed(p1, s1, e1, changed_lines)) or (
+                        s2 > 0 and line_in_changed(p2, s2, e2, changed_lines)
+                    ):
+                        kept_dups.append(f"{p1}:{s1}-{e1} <-> {p2}:{s2}-{e2}")
+                passed = len(kept_dups) == 0
+                combined = "\n".join(kept_dups)
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
+
     checks.append({"tool": "jscpd (duplicates)", "passed": passed, "output": trim_lines(combined)})
     return passed
 
@@ -381,18 +433,145 @@ def ensure_dart_pub_get(dart_files: list[str], cwd: Path) -> None:
                 run_cmd(["flutter", "pub", "run", "build_runner", "build", "--delete-conflicting-outputs"], root)
 
 
+def run_java_checkstyle(
+    java_files: list[str],
+    cwd: Path,
+    checks: list[dict[str, Any]],
+    missing_tools: list[str],
+    changed_lines: dict[str, set[int]] | None = None,
+) -> bool:
+    """Run Gradle or Maven checkstyle scoped to changed Java files and lines."""
+    if (cwd / "gradlew").exists():
+        tool_name = "gradle checkstyle"
+        exe = "./gradlew"
+        cmd = ["./gradlew", "-q", "checkstyleMain"]
+    elif (cwd / "pom.xml").exists():
+        tool_name = "mvn checkstyle"
+        exe = "mvn"
+        includes = [
+            f.split("src/main/java/", 1)[1] if "src/main/java/" in f else f"**/{Path(f).name}"
+            for f in java_files
+            if "src/test/" not in f
+        ]
+        if not includes:
+            checks.append({"tool": tool_name, "passed": True, "output": ""})
+            return True
+        cmd = [
+            "mvn",
+            "-q",
+            "-Dcheckstyle.consoleOutput=true",
+            f"-Dcheckstyle.includes={','.join(includes)}",
+            "checkstyle:check",
+        ]
+    else:
+        return True
+
+    if not shutil.which(exe) and not (exe.startswith("./") and (cwd / exe[2:]).exists()):
+        if exe not in missing_tools:
+            missing_tools.append(exe)
+        return False
+
+    res = run_cmd(cmd, cwd)
+    passed = res.returncode == 0
+    combined = res.stdout + ("\n" + res.stderr if res.stderr else "")
+    if not passed:
+        target_set = set(java_files)
+        kept: list[str] = []
+        matched_any_diag = False
+        resolved_cwd = cwd.resolve()
+        for ln in combined.splitlines():
+            m = re.search(r"([^\s:]+\.java):(\d+)(?::\d+)?:", ln)
+            if m:
+                matched_any_diag = True
+                raw_path = m.group(1)
+                ln_no = int(m.group(2))
+                try:
+                    rel = str(Path(raw_path).resolve().relative_to(resolved_cwd))
+                except ValueError:
+                    rel = raw_path.lstrip("./")
+                if rel in target_set and line_in_changed(rel, ln_no, ln_no, changed_lines):
+                    kept.append(ln)
+        if matched_any_diag:
+            passed = len(kept) == 0
+            combined = "\n".join(kept)
+
+    checks.append({"tool": tool_name, "passed": passed, "output": trim_lines(combined)})
+    return passed
+
+
 def run_shared_complexity_and_dup(
     files: list[str],
     cwd: Path,
     checks: list[dict[str, Any]],
     missing_tools: list[str],
+    changed_lines: dict[str, set[int]] | None = None,
 ) -> bool:
     """Run language-agnostic cognitive/cyclomatic complexity & duplicate checks if available."""
     ok = True
     if files:
-        ok &= record_check(checks, missing_tools, "lizard (complexity)", ["lizard", "-C", "15", "-w", *files], cwd)
-        ok &= run_jscpd_on_files(files, cwd, checks, missing_tools)
+        ok &= record_check(
+            checks,
+            missing_tools,
+            "lizard (complexity)",
+            ["lizard", "-C", "15", "-w", *files],
+            cwd,
+            changed_lines=changed_lines,
+        )
+        ok &= run_jscpd_on_files(files, cwd, checks, missing_tools, changed_lines=changed_lines)
     return ok
+
+
+def run_dupl_on_files(
+    go_files: list[str],
+    cwd: Path,
+    checks: list[dict[str, Any]],
+    missing_tools: list[str],
+    changed_lines: dict[str, set[int]] | None = None,
+) -> bool:
+    """Run Go dupl and keep only duplicate clone groups touching changed lines."""
+    if not shutil.which("dupl"):
+        if "dupl" not in missing_tools:
+            missing_tools.append("dupl")
+        return False
+    if not go_files:
+        return True
+
+    res = run_cmd(["dupl", "-t", "50", *go_files], cwd)
+    combined = res.stdout + ("\n" + res.stderr if res.stderr else "")
+    passed = res.returncode == 0
+    if changed_lines is not None and combined.strip():
+        groups: list[list[str]] = []
+        current: list[str] = []
+        for ln in combined.splitlines():
+            if ln.strip().startswith("found ") and current:
+                groups.append(current)
+                current = [ln]
+            elif ln.strip():
+                current.append(ln)
+            elif current:
+                groups.append(current)
+                current = []
+        if current:
+            groups.append(current)
+
+        kept_groups: list[str] = []
+        for grp in groups:
+            touches_diff = False
+            for ln in grp:
+                m = re.search(r"([^\s:]+\.go):(\d+),(\d+)", ln)
+                if m:
+                    rel = normalize_diag_path(m.group(1), cwd)
+                    if line_in_changed(rel, int(m.group(2)), int(m.group(3)), changed_lines):
+                        touches_diff = True
+                        break
+            if touches_diff:
+                kept_groups.append("\n".join(grp))
+        if any(re.search(r"[^\s:]+\.go:\d+,\d+", ln) for ln in combined.splitlines()):
+            passed = len(kept_groups) == 0
+            combined = "\n".join(kept_groups)
+
+    checks.append({"tool": "dupl", "passed": passed, "output": trim_lines(combined)})
+    return passed
 
 
 def run_gitleaks_on_files(
@@ -799,12 +978,19 @@ def main() -> int:
                 non_gen_go_files = [f for f in lang_files if not is_generated_go_file(f)]
                 if non_gen_go_files:
                     if shutil.which("golangci-lint"):
-                        all_passed &= record_check(checks, missing_tools, "golangci-lint", ["golangci-lint", "run", f"--new-from-rev=origin/{args.base}"], cwd)
+                        all_passed &= record_check(
+                            checks,
+                            missing_tools,
+                            "golangci-lint",
+                            ["golangci-lint", "run", f"--new-from-rev=origin/{args.base}"],
+                            cwd,
+                            changed_lines=changed_lines,
+                        )
                     elif shutil.which("go"):
                         pkgs = sorted({"./" + str(Path(f).parent) if str(Path(f).parent) != "." else "." for f in non_gen_go_files})
-                        all_passed &= record_check(checks, missing_tools, "go vet", ["go", "vet", *pkgs], cwd)
+                        all_passed &= record_check(checks, missing_tools, "go vet", ["go", "vet", *pkgs], cwd, changed_lines=changed_lines)
                     all_passed &= run_gocognit_on_files(non_gen_go_files, cwd, checks, missing_tools, changed_lines)
-                    all_passed &= record_check(checks, missing_tools, "dupl", ["dupl", "-t", "50", *non_gen_go_files], cwd)
+                    all_passed &= run_dupl_on_files(non_gen_go_files, cwd, checks, missing_tools, changed_lines)
                     if not args.skip_coverage:
                         cov = run_go_coverage(non_gen_go_files, cwd, args.min_coverage, changed_lines)
                         coverage["go"] = cov
@@ -814,11 +1000,8 @@ def main() -> int:
                     coverage["go"] = {"tool": "go test", "skipped": True, "reason": "only generated Go files changed"}
 
             elif lang == "java":
-                if (cwd / "gradlew").exists():
-                    all_passed &= record_check(checks, missing_tools, "gradle checkstyle", ["./gradlew", "-q", "checkstyleMain"], cwd, binary="./gradlew")
-                elif (cwd / "pom.xml").exists():
-                    all_passed &= record_check(checks, missing_tools, "mvn checkstyle", ["mvn", "-q", "checkstyle:check"], cwd, binary="mvn")
-                all_passed &= run_shared_complexity_and_dup(lang_files, cwd, checks, missing_tools)
+                all_passed &= run_java_checkstyle(lang_files, cwd, checks, missing_tools, changed_lines)
+                all_passed &= run_shared_complexity_and_dup(lang_files, cwd, checks, missing_tools, changed_lines)
                 if not args.skip_coverage:
                     cov = run_java_coverage(cwd, args.min_coverage)
                     coverage["java"] = cov
@@ -827,8 +1010,8 @@ def main() -> int:
 
             elif lang == "dart":
                 ensure_dart_pub_get(lang_files, cwd)
-                all_passed &= record_check(checks, missing_tools, "dart analyze", ["dart", "analyze", *lang_files], cwd)
-                all_passed &= run_shared_complexity_and_dup(lang_files, cwd, checks, missing_tools)
+                all_passed &= record_check(checks, missing_tools, "dart analyze", ["dart", "analyze", *lang_files], cwd, changed_lines=changed_lines)
+                all_passed &= run_shared_complexity_and_dup(lang_files, cwd, checks, missing_tools, changed_lines)
 
             elif lang == "python":
                 if shutil.which("ruff"):
@@ -836,21 +1019,21 @@ def main() -> int:
                 else:
                     all_passed &= record_check(checks, missing_tools, "flake8", ["flake8", *lang_files], cwd, changed_lines=changed_lines)
                 all_passed &= record_check(checks, missing_tools, "radon (complexity)", ["radon", "cc", "-s", "-n", "C", *lang_files], cwd)
-                all_passed &= run_shared_complexity_and_dup(lang_files, cwd, checks, missing_tools)
+                all_passed &= run_shared_complexity_and_dup(lang_files, cwd, checks, missing_tools, changed_lines)
 
             elif lang == "swift":
                 cmd = ["swiftlint", "lint", "--quiet"]
                 for f in lang_files:
                     cmd.extend(["--path", f])
                 all_passed &= record_check(checks, missing_tools, "swiftlint", cmd, cwd, changed_lines=changed_lines)
-                all_passed &= run_shared_complexity_and_dup(lang_files, cwd, checks, missing_tools)
+                all_passed &= run_shared_complexity_and_dup(lang_files, cwd, checks, missing_tools, changed_lines)
 
             elif lang == "kotlin":
                 if shutil.which("ktlint"):
                     all_passed &= record_check(checks, missing_tools, "ktlint", ["ktlint", *lang_files], cwd, changed_lines=changed_lines)
                 elif (cwd / "gradlew").exists():
-                    all_passed &= record_check(checks, missing_tools, "gradle detekt", ["./gradlew", "-q", "detekt"], cwd, binary="./gradlew")
-                all_passed &= run_shared_complexity_and_dup(lang_files, cwd, checks, missing_tools)
+                    all_passed &= record_check(checks, missing_tools, "gradle detekt", ["./gradlew", "-q", "detekt"], cwd, binary="./gradlew", changed_lines=changed_lines)
+                all_passed &= run_shared_complexity_and_dup(lang_files, cwd, checks, missing_tools, changed_lines)
 
             elif lang in ("javascript", "typescript"):
                 eslint_bin = "eslint" if shutil.which("eslint") else ("npx" if shutil.which("npx") else None)
@@ -861,8 +1044,8 @@ def main() -> int:
                 else:
                     missing_tools.append("eslint")
                 if lang == "typescript" and (cwd / "tsconfig.json").exists() and shutil.which("npx"):
-                    all_passed &= record_check(checks, missing_tools, "tsc", ["npx", "--no-install", "tsc", "--noEmit"], cwd, binary="npx")
-                all_passed &= run_shared_complexity_and_dup(lang_files, cwd, checks, missing_tools)
+                    all_passed &= record_check(checks, missing_tools, "tsc", ["npx", "--no-install", "tsc", "--noEmit"], cwd, binary="npx", changed_lines=changed_lines)
+                all_passed &= run_shared_complexity_and_dup(lang_files, cwd, checks, missing_tools, changed_lines)
 
         if args.security and changed_files:
             non_gen_files = [f for f in changed_files if not is_generated_go_file(f)]
